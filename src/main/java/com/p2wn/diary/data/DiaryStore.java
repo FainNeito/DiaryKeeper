@@ -334,9 +334,22 @@ public final class DiaryStore {
         });
     }
 
+    private static final String SAFE_RELEASE = "No inventory write attempted";
+    private static String safeReleaseStatus(Throwable failure) {
+        return SAFE_RELEASE + ": " + failure.getClass().getSimpleName();
+    }
+
+    public static boolean canRetryDelivery(PendingDelivery delivery) {
+        return delivery.lifecycle() == DeliveryLifecycle.QUEUED
+                || delivery.lifecycle() == DeliveryLifecycle.RELEASE_PENDING
+                && delivery.lastPersistenceError() != null
+                && delivery.lastPersistenceError().startsWith(SAFE_RELEASE);
+    }
+
     public CompletableFuture<Boolean> recoverInterruptedDeliveryReleases() {
         List<DeliveryEntry> interrupted = getDeliveryEntries().stream()
-                .filter(entry -> entry.delivery().lifecycle() == DeliveryLifecycle.RELEASE_PENDING).toList();
+                .filter(entry -> entry.delivery().lifecycle() == DeliveryLifecycle.RELEASE_PENDING
+                        && canRetryDelivery(entry.delivery())).toList();
         if (interrupted.isEmpty()) return CompletableFuture.completedFuture(false);
         for (DeliveryEntry entry : interrupted) {
             updateDeliveryLifecycle(entry.playerId(), entry.delivery().token(), DeliveryLifecycle.RELEASE_PENDING,
@@ -359,7 +372,7 @@ public final class DiaryStore {
                 }
                 for (DeliveryEntry entry : interrupted) {
                     updateDeliveryLifecycle(entry.playerId(), entry.delivery().token(), DeliveryLifecycle.QUEUED,
-                            DeliveryLifecycle.RELEASE_PENDING, rootMessage(failure));
+                            DeliveryLifecycle.RELEASE_PENDING, safeReleaseStatus(failure));
                 }
                 result.complete(false);
             });
@@ -414,9 +427,10 @@ public final class DiaryStore {
         return updateDeliveryLifecycle(playerId, token, DeliveryLifecycle.CLAIMED, DeliveryLifecycle.QUEUED, null);
     }
 
+    /** Call only when this attempt definitely did not write to the player's inventory. */
     public CompletableFuture<Boolean> releaseDeliveryClaimDurably(UUID playerId, UUID deliveryId) {
         if (!updateDeliveryLifecycle(playerId, deliveryId, DeliveryLifecycle.CLAIMED,
-                DeliveryLifecycle.RELEASE_PENDING, null)) {
+                DeliveryLifecycle.RELEASE_PENDING, SAFE_RELEASE)) {
             return CompletableFuture.completedFuture(false);
         }
         CompletableFuture<Boolean> result = new CompletableFuture<>();
@@ -427,7 +441,7 @@ public final class DiaryStore {
             }
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 if (firstFailure != null) {
-                    recordDeliveryPersistenceError(playerId, deliveryId, rootMessage(firstFailure));
+                    recordDeliveryPersistenceError(playerId, deliveryId, safeReleaseStatus(firstFailure));
                     result.completeExceptionally(firstFailure);
                     return;
                 }
@@ -446,8 +460,7 @@ public final class DiaryStore {
                             result.complete(true);
                         } else {
                             updateDeliveryLifecycle(playerId, deliveryId, DeliveryLifecycle.QUEUED,
-                                    DeliveryLifecycle.RELEASE_PENDING, rootMessage(secondFailure));
-                            recordDeliveryPersistenceError(playerId, deliveryId, rootMessage(secondFailure));
+                                    DeliveryLifecycle.RELEASE_PENDING, safeReleaseStatus(secondFailure));
                             result.completeExceptionally(secondFailure);
                         }
                     });
@@ -466,18 +479,28 @@ public final class DiaryStore {
         return false;
     }
 
-    public boolean markDeliveryDelivered(UUID playerId, UUID token) {
+    // Retained for direct store fixtures. Runtime completion uses the durable receipt path.
+    boolean markDeliveryDelivered(UUID playerId, UUID token) {
         return updateDeliveryLifecycle(playerId, token, DeliveryLifecycle.CLAIMED, DeliveryLifecycle.DELIVERED, null);
     }
 
-    public boolean confirmDeliveryPresent(UUID playerId, UUID deliveryId) {
-        DeliveryEntry entry = getDeliveryEntry(deliveryId);
-        if (entry == null || !entry.playerId().equals(playerId)
-                || entry.delivery().lifecycle() == DeliveryLifecycle.DELIVERED) {
-            return false;
+    /** Preserve possible existing cargo rather than automatically issuing a replacement. */
+    public boolean holdUnprovenQueuedDelivery(UUID playerId, UUID token) {
+        return updateDeliveryLifecycle(playerId, token, DeliveryLifecycle.QUEUED, DeliveryLifecycle.CLAIMED,
+                "REVIEW: existing item or receipt observed; cargo was not reissued");
+    }
+
+    public boolean recordClaimedDeliveryStatus(UUID playerId, UUID token, String status) {
+        return updateDeliveryLifecycle(playerId, token, DeliveryLifecycle.CLAIMED, DeliveryLifecycle.CLAIMED, status);
+    }
+
+    /** The caller has verified this recipient's token in player data loaded on join. */
+    public CompletableFuture<Boolean> confirmReloadedDeliveryDurably(UUID playerId, UUID token) {
+        DeliveryEntry entry = getDeliveryEntry(token);
+        if (entry == null || !entry.playerId().equals(playerId)) {
+            return CompletableFuture.completedFuture(false);
         }
-        return updateDeliveryLifecycle(playerId, deliveryId, entry.delivery().lifecycle(),
-                DeliveryLifecycle.DELIVERED, null);
+        return finishDeliveryDurably(entry);
     }
 
     private boolean updateDeliveryLifecycle(UUID playerId, UUID token, DeliveryLifecycle expected, DeliveryLifecycle replacement) {
@@ -497,8 +520,10 @@ public final class DiaryStore {
         for (int i = 0; i < deliveries.size(); i++) {
             PendingDelivery delivery = deliveries.get(i);
             if (token.equals(delivery.token()) && delivery.lifecycle() == expected) {
+                if (expected == replacement && Objects.equals(persistenceError, delivery.lastPersistenceError())) return false;
                 long now = Instant.now().getEpochSecond();
-                long claimedAt = replacement == DeliveryLifecycle.CLAIMED ? now : delivery.claimedAt();
+                long claimedAt = replacement == DeliveryLifecycle.CLAIMED && expected != DeliveryLifecycle.CLAIMED
+                        ? now : delivery.claimedAt();
                 long deliveredAt = replacement == DeliveryLifecycle.DELIVERED ? now : delivery.deliveredAt();
                 deliveries.set(i, new PendingDelivery(delivery.reason(), delivery.item(), token, replacement,
                         delivery.createdAt(), claimedAt, deliveredAt, persistenceError));
@@ -536,7 +561,8 @@ public final class DiaryStore {
 
     public CompletableFuture<Boolean> retryDeliveryDurably(UUID deliveryId) {
         DeliveryEntry entry = getDeliveryEntry(deliveryId);
-        if (entry == null || entry.delivery().lifecycle() == DeliveryLifecycle.DELIVERED) {
+        // A surviving claim or a legacy release may follow an interrupted/partial insertion.
+        if (entry == null || !canRetryDelivery(entry.delivery())) {
             return CompletableFuture.completedFuture(false);
         }
         DeliveryLifecycle lifecycle = entry.delivery().lifecycle();
@@ -552,10 +578,14 @@ public final class DiaryStore {
     }
 
     public CompletableFuture<Boolean> markDeliveryDeliveredDurably(UUID deliveryId) {
-        DeliveryEntry entry = getDeliveryEntry(deliveryId);
+        return finishDeliveryDurably(getDeliveryEntry(deliveryId));
+    }
+
+    private CompletableFuture<Boolean> finishDeliveryDurably(DeliveryEntry entry) {
         if (entry == null || entry.delivery().lifecycle() == DeliveryLifecycle.DELIVERED) {
             return CompletableFuture.completedFuture(false);
         }
+        UUID deliveryId = entry.delivery().token();
         DeliveryLifecycle previous = entry.delivery().lifecycle();
         if (!updateDeliveryLifecycle(entry.playerId(), deliveryId, previous, DeliveryLifecycle.DELIVERED, null)) {
             return CompletableFuture.completedFuture(false);
@@ -717,9 +747,20 @@ public final class DiaryStore {
         return entries;
     }
 
+    public List<DeliveryEntry> getDeliveryEntries(UUID playerId) {
+        PlayerRecord record = records.get(playerId);
+        return record == null ? List.of() : record.pendingDeliveries.stream()
+                .map(delivery -> new DeliveryEntry(playerId, delivery.copy())).toList();
+    }
+
     public DeliveryEntry getDeliveryEntry(UUID deliveryId) {
-        return getDeliveryEntries().stream()
-                .filter(entry -> deliveryId.equals(entry.delivery().token())).findFirst().orElse(null);
+        if (deliveryId == null) return null;
+        for (Map.Entry<UUID, PlayerRecord> entry : records.entrySet()) {
+            for (PendingDelivery delivery : entry.getValue().pendingDeliveries) {
+                if (deliveryId.equals(delivery.token())) return new DeliveryEntry(entry.getKey(), delivery.copy());
+            }
+        }
+        return null;
     }
 
     public boolean cancelDelivery(UUID deliveryId) {
@@ -1300,7 +1341,7 @@ public final class DiaryStore {
             PlayerRecord record = entry.getValue();
 
             players.add(new PlayerRow(playerKey, record.diaryId, record.issuedAt,
-                    record.advancementEvidenceInitialized, record.advancementEvidence));
+                    record.advancementEvidenceInitialized ? record.advancementEvidence : null));
             int deliveryIndex = 0;
             for (PendingDelivery delivery : record.pendingDeliveries) {
                 String basePath = "pendingDeliveries." + playerKey + "." + deliveryIndex++;
@@ -1949,14 +1990,14 @@ public final class DiaryStore {
         }
     }
 
-    private record PlayerRow(String key, String id, Long issuedAt, boolean hasEvidence,
+    private record PlayerRow(String key, String id, Long issuedAt,
                              DiaryAdvancementEvidence evidence) {
         void write(FileConfiguration data) {
-            if (id == null && issuedAt == null && !hasEvidence) return;
+            if (id == null && issuedAt == null && evidence == null) return;
             var section = data.createSection("players." + key);
             section.set("id", id);
             section.set("issuedAt", issuedAt);
-            if (hasEvidence) {
+            if (evidence != null) {
                 var advancement = section.createSection("advancements");
                 advancement.set("received", evidence.received());
                 advancement.set("edits", evidence.edits());
