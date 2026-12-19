@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -35,8 +36,18 @@ import java.util.concurrent.ExecutionException;
 public final class DiaryStore {
 
     private static final long UNSET_ISSUED_AT = 0L;
+    private static final int WARMUP_ITEMS_PER_TICK = 4;
+    private static final long WARMUP_NANOS_PER_TICK = 1_500_000L;
+    private static final long SLOW_SNAPSHOT_NANOS = 20_000_000L;
+
+    private enum WarmItemKind { TRACKED, DELIVERY, PURGE }
+    private record WarmItem(WarmItemKind kind, String diaryId, UUID playerId, UUID token) { }
 
     public enum DurableQueueResult { SAVED, ALREADY_QUEUED, SAVE_FAILED, PLUGIN_DISABLED }
+
+    record SnapshotMetrics(int playerRecords, int trackedRecords, int deliveryRecords,
+                           int purgeRecords, long elapsedNanos, long encodingNanos,
+                           long cacheHits, long encodings) { }
 
     private static final class PlayerRecord {
         private String diaryId;
@@ -59,6 +70,7 @@ public final class DiaryStore {
     private final Plugin plugin;
     private final File file;
     private final PersistenceWriter persistenceWriter;
+    private final SnapshotItemCache itemCache;
     private final Object stateLock = new Object();
     private final Object fileSaveLock = new Object();
     private final Map<UUID, PlayerRecord> records = new HashMap<>();
@@ -78,23 +90,32 @@ public final class DiaryStore {
     private boolean saveQueued;
     private CompletableFuture<Void> runningSave;
     private BukkitTask autosaveTask;
+    private Optional<BukkitTask> warmupTask = Optional.empty();
+    private final Deque<WarmItem> warmupQueue = new ArrayDeque<>();
     private PerformanceMonitor performanceMonitor;
     private long lastPruneAt;
+    private SnapshotMetrics recentSnapshotMetrics;
 
     public DiaryStore(Plugin plugin) {
         this(plugin, null);
     }
 
     DiaryStore(Plugin plugin, PersistenceWriter persistenceWriter) {
+        this(plugin, persistenceWriter, new SnapshotItemCache());
+    }
+
+    DiaryStore(Plugin plugin, PersistenceWriter persistenceWriter, SnapshotItemCache itemCache) {
         this.plugin = plugin;
         this.file = new File(plugin.getDataFolder(), "diaries.yml");
         this.persistenceWriter = persistenceWriter;
+        this.itemCache = Objects.requireNonNull(itemCache);
     }
 
     public void load() {
         records.clear();
         diaryRecords.clear();
         purgeOperations.clear();
+        itemCache.clear();
         lastWorldUid = null;
         dirty = false;
 
@@ -115,12 +136,16 @@ public final class DiaryStore {
         pendingDeliveryIdsMigrated = migratePendingDeliveryIds();
     }
 
+    SnapshotMetrics lastSnapshotMetrics() {
+        return recentSnapshotMetrics;
+    }
+
     public void reloadAutosave() {
         stopAutosave();
         int interval = Math.max(20, plugin.getConfig().getInt("storage.save-interval-ticks", 1200));
         autosaveTask = plugin.getServer().getScheduler().runTaskTimer(plugin, () -> {
             pruneRetainedState();
-            flushIfDirty();
+            autosaveWithWarmup();
         }, interval, interval);
     }
 
@@ -154,6 +179,7 @@ public final class DiaryStore {
         records.clear();
         diaryRecords.clear();
         purgeOperations.clear();
+        itemCache.clear();
         markDirty();
     }
 
@@ -287,6 +313,7 @@ public final class DiaryStore {
         if (record.pendingDeliveries.stream().anyMatch(delivery -> deliveryId.equals(delivery.token()))) {
             return false;
         }
+        itemCache.invalidateDelivery(playerId, deliveryId);
         record.pendingDeliveries.addLast(new PendingDelivery(reason, item, deliveryId));
         markDirty();
         return true;
@@ -689,7 +716,10 @@ public final class DiaryStore {
         if (ownerName != null && !ownerName.isBlank()) {
             state.ownerName = ownerName;
         }
-        state.snapshot = snapshot.clone();
+        if (state.snapshot == null || !state.snapshot.equals(snapshot)) {
+            state.snapshot = snapshot.clone();
+            itemCache.invalidateTracked(diaryId);
+        }
         state.snapshotUpdatedAt = Instant.now().getEpochSecond();
         state.location = location;
         if (location != null) {
@@ -752,7 +782,10 @@ public final class DiaryStore {
         if (ownerName != null && !ownerName.isBlank()) {
             state.ownerName = ownerName;
         }
-        state.snapshot = snapshot.clone();
+        if (state.snapshot == null || !state.snapshot.equals(snapshot)) {
+            state.snapshot = snapshot.clone();
+            itemCache.invalidateTracked(diaryId);
+        }
         state.snapshotUpdatedAt = Instant.now().getEpochSecond();
         markDirty();
     }
@@ -870,6 +903,7 @@ public final class DiaryStore {
 
     public void addPurgeOperation(PurgeOperation operation) {
         operation.attachDirtyCallback(this::markDirty);
+        itemCache.invalidatePurge(operation.operationId());
         purgeOperations.put(operation.operationId(), operation);
         markDirty();
     }
@@ -1020,6 +1054,107 @@ public final class DiaryStore {
         }
     }
 
+    /** Warm cold item encodings across ticks without postponing explicit durable flushes. */
+    private void autosaveWithWarmup() {
+        if (!isDirtyAndIdle() || warmupTask.isPresent()) return;
+        findMissingEncodings();
+        if (warmupQueue.isEmpty()) {
+            flushNow();
+            return;
+        }
+        warmupTask = Optional.of(plugin.getServer().getScheduler().runTaskTimer(
+                plugin, this::warmupTick, 1L, 1L));
+    }
+
+    private void findMissingEncodings() {
+        warmupQueue.clear();
+        findMissingTrackedEncodings();
+        findMissingDeliveryEncodings();
+        findMissingPurgeEncodings();
+    }
+
+    private void findMissingTrackedEncodings() {
+        for (Map.Entry<String, DiaryRecordState> entry : diaryRecords.entrySet()) {
+            if (entry.getValue().snapshot != null && !itemCache.hasTracked(entry.getKey())) {
+                warmupQueue.addLast(new WarmItem(WarmItemKind.TRACKED, entry.getKey(), null, null));
+            }
+        }
+    }
+
+    private void findMissingDeliveryEncodings() {
+        records.forEach((playerId, record) -> {
+            for (PendingDelivery delivery : record.pendingDeliveries) {
+                if (!itemCache.hasDelivery(playerId, delivery.token())) {
+                    warmupQueue.addLast(new WarmItem(WarmItemKind.DELIVERY, null, playerId, delivery.token()));
+                }
+            }
+        });
+    }
+
+    private void findMissingPurgeEncodings() {
+        for (PurgeOperation operation : purgeOperations.values()) {
+            if (!itemCache.hasPurge(operation.operationId()) && operation.snapshot() != null) {
+                warmupQueue.addLast(new WarmItem(WarmItemKind.PURGE, null, null, operation.operationId()));
+            }
+        }
+    }
+
+    private void warmupTick() {
+        long started = System.nanoTime();
+        try {
+            for (int count = 0; count < WARMUP_ITEMS_PER_TICK && !warmupQueue.isEmpty(); count++) {
+                encodeWarmItem(warmupQueue.removeFirst());
+                if (System.nanoTime() - started >= WARMUP_NANOS_PER_TICK) break;
+            }
+        } catch (IOException | RuntimeException ex) {
+            stopWarmup();
+            plugin.getLogger().warning("Diary autosave item encoding failed: " + ex.getMessage());
+            return;
+        }
+        if (!warmupQueue.isEmpty()) return;
+        findMissingEncodings();
+        if (warmupQueue.isEmpty()) {
+            stopWarmup();
+            if (isDirtyAndIdle()) flushNow();
+        }
+    }
+
+    private void encodeWarmItem(WarmItem target) throws IOException {
+        switch (target.kind()) {
+            case TRACKED -> {
+                DiaryRecordState state = diaryRecords.get(target.diaryId());
+                if (state != null && state.snapshot != null) {
+                    itemCache.tracked(target.diaryId(), state.snapshot);
+                }
+            }
+            case PURGE -> {
+                PurgeOperation operation = purgeOperations.get(target.token());
+                if (operation != null && operation.snapshot() != null) {
+                    itemCache.purge(target.token(), operation.snapshot());
+                }
+            }
+            case DELIVERY -> warmDelivery(target);
+            default -> throw new IllegalStateException("Unknown autosave item kind: " + target.kind());
+        }
+    }
+
+    private void warmDelivery(WarmItem target) throws IOException {
+        PlayerRecord record = records.get(target.playerId());
+        if (record == null) return;
+        for (PendingDelivery delivery : record.pendingDeliveries) {
+            if (Objects.equals(delivery.token(), target.token())) {
+                itemCache.delivery(target.playerId(), delivery.token(), delivery.item());
+                return;
+            }
+        }
+    }
+
+    private void stopWarmup() {
+        warmupTask.ifPresent(BukkitTask::cancel);
+        warmupTask = Optional.empty();
+        warmupQueue.clear();
+    }
+
     public void pruneRetainedState() {
         long now = Instant.now().getEpochSecond();
         if (now - lastPruneAt < 3600L) {
@@ -1069,6 +1204,7 @@ public final class DiaryStore {
     }
 
     public void flushNow() {
+        stopWarmup();
         synchronized (stateLock) {
             if (!dirty) {
                 countSaveSkipped();
@@ -1083,7 +1219,7 @@ public final class DiaryStore {
         SaveSnapshot snapshot;
         try {
             snapshot = createSnapshot();
-        } catch (IOException ex) {
+        } catch (IOException | RuntimeException ex) {
             if (performanceMonitor != null) {
                 performanceMonitor.yamlSaveFailed();
             }
@@ -1104,7 +1240,25 @@ public final class DiaryStore {
             performanceMonitor.yamlSaveQueued();
             performanceMonitor.yamlSaveRunning(1);
         }
-        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> saveSnapshot(snapshot, future, false));
+        scheduleSnapshot(snapshot, future);
+    }
+
+    private void scheduleSnapshot(SaveSnapshot snapshot, CompletableFuture<Void> future) {
+        try {
+            plugin.getServer().getScheduler().runTaskAsynchronously(
+                    plugin, () -> saveSnapshot(snapshot, future, false));
+        } catch (RuntimeException ex) {
+            synchronized (stateLock) {
+                saveQueued = false;
+                if (Objects.equals(runningSave, future)) runningSave = null; // NOPMD: rejected schedule must allow retry
+            }
+            if (performanceMonitor != null) {
+                performanceMonitor.yamlSaveRunning(0);
+                performanceMonitor.yamlSaveFailed();
+            }
+            plugin.getLogger().warning("Unable to schedule diaries.yml save: " + ex.getMessage());
+            future.completeExceptionally(ex);
+        }
     }
 
     /**
@@ -1112,33 +1266,13 @@ public final class DiaryStore {
      * Callers must not touch Bukkit state from the completion thread.
      */
     public CompletableFuture<Void> flushDurably() {
-        CompletableFuture<Void> previous;
         synchronized (stateLock) {
             if (!dirty && runningSave == null) {
                 return CompletableFuture.completedFuture(null);
             }
-            previous = runningSave;
-        }
-        if (previous != null) {
-            return previous.thenCompose(ignored -> {
-                // One write may be in progress while a new mutation is staged. Its completion
-                // runs on the file thread, but createSnapshot serializes Bukkit ItemStacks.
-                CompletableFuture<Void> next = new CompletableFuture<>();
-                if (!plugin.isEnabled()) {
-                    return CompletableFuture.failedFuture(new IOException("Plugin disabled while waiting for durable save"));
-                }
-                plugin.getServer().getScheduler().runTask(plugin, () -> {
-                    if (!plugin.isEnabled()) {
-                        next.completeExceptionally(new IOException("Plugin disabled while waiting for durable save"));
-                        return;
-                    }
-                    flushDurably().whenComplete((saved, failure) -> {
-                        if (failure == null) next.complete(null);
-                        else next.completeExceptionally(failure);
-                    });
-                });
-                return next;
-            });
+            if (runningSave != null) {
+                return resumeDurableFlush(runningSave);
+            }
         }
         flushNow();
         synchronized (stateLock) {
@@ -1150,7 +1284,24 @@ public final class DiaryStore {
         }
     }
 
+    private CompletableFuture<Void> resumeDurableFlush(CompletableFuture<Void> current) {
+        return current.thenCompose(ignored -> {
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            try {
+                plugin.getServer().getScheduler().runTask(plugin, () ->
+                        flushDurably().whenComplete((value, error) -> {
+                            if (error == null) result.complete(null);
+                            else result.completeExceptionally(error);
+                        }));
+            } catch (IllegalStateException ex) {
+                result.completeExceptionally(ex);
+            }
+            return result;
+        });
+    }
+
     public void flushNowBlocking(String reason) {
+        stopWarmup();
         waitForRunningSave(reason);
         synchronized (stateLock) {
             if (!dirty) {
@@ -1162,7 +1313,7 @@ public final class DiaryStore {
         SaveSnapshot snapshot;
         try {
             snapshot = createSnapshot();
-        } catch (IOException ex) {
+        } catch (IOException | RuntimeException ex) {
             if (performanceMonitor != null) {
                 performanceMonitor.yamlSaveFailed();
             }
@@ -1173,7 +1324,15 @@ public final class DiaryStore {
     }
 
     private SaveSnapshot createSnapshot() throws IOException {
+        long started = System.nanoTime();
+        long encodedBefore = itemCache.encodingNanos();
+        long hitsBefore = itemCache.hits();
+        long missesBefore = itemCache.misses();
         FileConfiguration data = new YamlConfiguration();
+        List<PlayerRow> players = new ArrayList<>(records.size());
+        List<IdentityRow> owners = new ArrayList<>(identities.size());
+        List<TrackedRow> tracked = new ArrayList<>(diaryRecords.size());
+        Set<SnapshotItemCache.DeliveryKey> liveDeliveryTokens = new HashSet<>();
         data.set("lastWorldUid", lastWorldUid);
         data.set("advancementEvidenceResetAfter", advancementEvidenceResetAfter);
 
@@ -1181,27 +1340,14 @@ public final class DiaryStore {
             String playerKey = entry.getKey().toString();
             PlayerRecord record = entry.getValue();
 
-            if (record.diaryId != null) {
-                data.set("players." + playerKey + ".id", record.diaryId);
-            }
-            if (record.issuedAt != null) {
-                data.set("players." + playerKey + ".issuedAt", record.issuedAt);
-            }
-            if (record.advancementEvidenceInitialized) {
-                DiaryAdvancementEvidence evidence = record.advancementEvidence;
-                String base = "players." + playerKey + ".advancements.";
-                data.set(base + "received", evidence.received());
-                data.set(base + "edits", evidence.edits());
-                data.set(base + "destructionAttempts", evidence.destructionAttempts());
-                data.set(base + "voidReturns", evidence.voidReturns());
-                data.set(base + "containerAttempts", evidence.containerAttempts());
-                data.set(base + "groundPickups", evidence.groundPickups());
-            }
+            players.add(new PlayerRow(playerKey, record.diaryId, record.issuedAt,
+                    record.advancementEvidenceInitialized ? record.advancementEvidence : null));
             int deliveryIndex = 0;
             for (PendingDelivery delivery : record.pendingDeliveries) {
                 String basePath = "pendingDeliveries." + playerKey + "." + deliveryIndex++;
                 data.set(basePath + ".reason", delivery.reason().name());
-                data.set(basePath + ".itemBase64", ItemIO.toBase64(delivery.item()));
+                data.set(basePath + ".itemBase64", itemCache.delivery(entry.getKey(), delivery.token(), delivery.item()));
+                if (delivery.token() != null) liveDeliveryTokens.add(new SnapshotItemCache.DeliveryKey(entry.getKey(), delivery.token()));
                 data.set(basePath + ".token", delivery.token() == null ? null : delivery.token().toString());
                 data.set(basePath + ".lifecycle", delivery.lifecycle().name());
                 data.set(basePath + ".createdAt", delivery.createdAt());
@@ -1220,42 +1366,42 @@ public final class DiaryStore {
         }
 
         for (PlayerIdentity identity : identities.values()) {
-            String base = "identities." + identity.uuid();
-            data.set(base + ".name", identity.currentName());
-            data.set(base + ".aliases", identity.aliases().stream().toList());
-            data.set(base + ".lastSeen", identity.lastSeen());
-            data.set(base + ".xuid", identity.xuid());
-            data.set(base + ".platform", identity.platform());
+            owners.add(new IdentityRow(identity.uuid(), identity.currentName(), List.copyOf(identity.aliases()),
+                    identity.lastSeen(), identity.xuid(), identity.platform()));
         }
-
-        for (Map.Entry<String, DiaryRecordState> entry : diaryRecords.entrySet()) {
-            String diaryId = entry.getKey();
+        for (var entry : diaryRecords.entrySet()) {
+            String id = entry.getKey();
             DiaryRecordState state = entry.getValue();
-            String basePath = "trackedDiaries." + diaryId;
-            data.set(basePath + ".ownerUuid", state.ownerUuid == null ? null : state.ownerUuid.toString());
-            data.set(basePath + ".ownerName", state.ownerName);
-            data.set(basePath + ".snapshotBase64", state.snapshot == null ? null : ItemIO.toBase64(state.snapshot));
-            data.set(basePath + ".snapshotUpdatedAt", state.snapshotUpdatedAt);
-            if (state.location != null) {
-                ConfigurationSection locationSection = data.createSection(basePath + ".location");
-                state.location.writeTo(locationSection);
-            }
-            for (int i = 0; i < state.locations.size(); i++) {
-                ConfigurationSection locationSection = data.createSection(basePath + ".locations." + i);
-                state.locations.get(i).writeTo(locationSection);
-            }
+            String encoded = state.snapshot == null ? null : itemCache.tracked(id, state.snapshot);
+            tracked.add(new TrackedRow(id, state.ownerUuid, state.ownerName, encoded, state.snapshotUpdatedAt,
+                    state.location, List.copyOf(state.locations)));
         }
 
         for (PurgeOperation operation : purgeOperations.values()) {
             writePurgeOperation(data, operation);
         }
 
-        return new SaveSnapshot(data, currentDirtyVersion());
+        itemCache.retain(diaryRecords.keySet(), liveDeliveryTokens, purgeOperations.keySet());
+        recentSnapshotMetrics = new SnapshotMetrics(records.size(), diaryRecords.size(),
+                liveDeliveryTokens.size(), purgeOperations.size(), System.nanoTime() - started,
+                itemCache.encodingNanos() - encodedBefore,
+                itemCache.hits() - hitsBefore, itemCache.misses() - missesBefore);
+        if (recentSnapshotMetrics.elapsedNanos() >= SLOW_SNAPSHOT_NANOS) {
+            plugin.getLogger().warning("Slow diary snapshot: players=" + recentSnapshotMetrics.playerRecords()
+                    + " tracked=" + recentSnapshotMetrics.trackedRecords()
+                    + " deliveries=" + recentSnapshotMetrics.deliveryRecords()
+                    + " purges=" + recentSnapshotMetrics.purgeRecords()
+                    + " elapsedMs=" + recentSnapshotMetrics.elapsedNanos() / 1_000_000L
+                    + " encodingMs=" + recentSnapshotMetrics.encodingNanos() / 1_000_000L
+                    + " encodings=" + recentSnapshotMetrics.encodings());
+        }
+        return new SaveSnapshot(data, players, owners, tracked, currentDirtyVersion());
     }
 
     private void saveSnapshot(SaveSnapshot snapshot, CompletableFuture<Void> future, boolean blocking) {
         boolean success = false;
         try {
+            snapshot.populateRows();
             if (persistenceWriter == null) {
                 writeAtomically(snapshot.data());
             } else {
@@ -1314,18 +1460,21 @@ public final class DiaryStore {
         synchronized (stateLock) {
             future = runningSave;
         }
-        if (future == null) {
-            return;
-        }
+        if (future == null) return;
         plugin.getLogger().info("Waiting for running diaries.yml async save before " + reason + " flush.");
-        try {
-            future.get();
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            plugin.getLogger().warning("Interrupted while waiting for diaries.yml async save before " + reason + ".");
-        } catch (ExecutionException ex) {
-            plugin.getLogger().warning("diaries.yml async save failed before " + reason + ": " + ex.getMessage());
+        boolean interrupted = false;
+        while (true) {
+            try {
+                future.get();
+                break;
+            } catch (InterruptedException ex) {
+                interrupted = true;
+            } catch (ExecutionException ex) {
+                plugin.getLogger().warning("diaries.yml async save failed before " + reason + ": " + ex.getMessage());
+                break;
+            }
         }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 
     private boolean isDirtyAndIdle() {
@@ -1417,8 +1566,10 @@ public final class DiaryStore {
                     ItemStack item = readItem(pending, basePath + ".itemBase64", basePath + ".item");
                     if (item != null) {
                         long createdAt = pending.getLong(basePath + ".createdAt", file.lastModified() / 1000L);
+                        UUID token = parseUuid(pending.getString(basePath + ".token"));
+                        itemCache.restoreDelivery(uuid, token, pending.getString(basePath + ".itemBase64"));
                         record.pendingDeliveries.addLast(new PendingDelivery(parseReason(rawReason), item,
-                                parseUuid(pending.getString(basePath + ".token")), parseEnum(DeliveryLifecycle.class,
+                                token, parseEnum(DeliveryLifecycle.class,
                                 pending.getString(basePath + ".lifecycle"), DeliveryLifecycle.QUEUED), createdAt,
                                 pending.getLong(basePath + ".claimedAt", 0L),
                                 pending.getLong(basePath + ".deliveredAt", 0L),
@@ -1474,6 +1625,7 @@ public final class DiaryStore {
             state.ownerUuid = parseUuid(section.getString("ownerUuid"));
             state.ownerName = section.getString("ownerName");
             state.snapshot = readItem(section, "snapshotBase64", "snapshot");
+            if (state.snapshot != null) itemCache.restoreTracked(diaryId, section.getString("snapshotBase64"));
             state.snapshotUpdatedAt = section.getLong("snapshotUpdatedAt", 0L);
             ConfigurationSection locationSection = section.getConfigurationSection("location");
             if (locationSection != null) {
@@ -1601,7 +1753,7 @@ public final class DiaryStore {
         data.set(base + ".state", operation.state().name());
         data.set(base + ".startedAt", operation.startedAt());
         data.set(base + ".completedAt", operation.completedAt());
-        data.set(base + ".snapshotBase64", operation.snapshot() == null ? null : ItemIO.toBase64(operation.snapshot()));
+        data.set(base + ".snapshotBase64", operation.snapshot() == null ? null : itemCache.purge(operation.operationId(), operation.snapshot()));
         data.set(base + ".onlinePlayersScanned", operation.onlinePlayersScanned());
         data.set(base + ".loadedChunksScanned", operation.loadedChunksScanned());
         data.set(base + ".pendingDeliveriesRemoved", operation.pendingDeliveriesRemoved());
@@ -1709,6 +1861,7 @@ public final class DiaryStore {
             operation.setVerificationRemovedBaseline(section.getInt("verificationRemovedBaseline"));
             operation.setVerificationGeneration(section.getInt("verificationGeneration"));
             operation.attachDirtyCallback(this::markDirty);
+            if (snapshot != null) itemCache.restorePurge(operationId, section.getString("snapshotBase64"));
             purgeOperations.put(operationId, operation);
         }
     }
@@ -1749,6 +1902,7 @@ public final class DiaryStore {
     }
 
     private void stopAutosave() {
+        stopWarmup();
         if (autosaveTask != null) {
             autosaveTask.cancel();
             autosaveTask = null;
@@ -1826,7 +1980,61 @@ public final class DiaryStore {
         return section.getItemStack(legacyPath);
     }
 
-    private record SaveSnapshot(FileConfiguration data, int version) {}
+    // These rows contain only immutable values. The writer owns the YAML tree after capture.
+    private record SaveSnapshot(FileConfiguration data, List<PlayerRow> players, List<IdentityRow> owners,
+                                List<TrackedRow> tracked, int version) {
+        void populateRows() {
+            players.forEach(row -> row.write(data));
+            owners.forEach(row -> row.write(data));
+            tracked.forEach(row -> row.write(data));
+        }
+    }
+
+    private record PlayerRow(String key, String id, Long issuedAt,
+                             DiaryAdvancementEvidence evidence) {
+        void write(FileConfiguration data) {
+            if (id == null && issuedAt == null && evidence == null) return;
+            var section = data.createSection("players." + key);
+            section.set("id", id);
+            section.set("issuedAt", issuedAt);
+            if (evidence != null) {
+                var advancement = section.createSection("advancements");
+                advancement.set("received", evidence.received());
+                advancement.set("edits", evidence.edits());
+                advancement.set("destructionAttempts", evidence.destructionAttempts());
+                advancement.set("voidReturns", evidence.voidReturns());
+                advancement.set("containerAttempts", evidence.containerAttempts());
+                advancement.set("groundPickups", evidence.groundPickups());
+            }
+        }
+    }
+
+    private record IdentityRow(UUID uuid, String name, List<String> aliases, long lastSeen,
+                               String xuid, String platform) {
+        void write(FileConfiguration data) {
+            var section = data.createSection("identities." + uuid);
+            section.set("name", name);
+            section.set("aliases", aliases);
+            section.set("lastSeen", lastSeen);
+            section.set("xuid", xuid);
+            section.set("platform", platform);
+        }
+    }
+
+    private record TrackedRow(String id, UUID owner, String name, String encoded, long updatedAt,
+                              DiaryLocationRecord location, List<DiaryLocationRecord> locations) {
+        void write(FileConfiguration data) {
+            var section = data.createSection("trackedDiaries." + id);
+            section.set("ownerUuid", owner == null ? null : owner.toString());
+            section.set("ownerName", name);
+            section.set("snapshotBase64", encoded);
+            section.set("snapshotUpdatedAt", updatedAt);
+            if (location != null) location.writeTo(section.createSection("location"));
+            for (int i = 0; i < locations.size(); i++) {
+                locations.get(i).writeTo(section.createSection("locations." + i));
+            }
+        }
+    }
 
     @FunctionalInterface
     interface PersistenceWriter {
