@@ -290,6 +290,13 @@ public final class DiaryPlugin extends JavaPlugin {
         pluginManager.registerEvents(new JoinListener(this), this);
         pluginManager.registerEvents(new DiaryAnalyticsListener(this), this);
         pluginManager.registerEvents(new EditListener(this), this);
+        if (pluginManager.isPluginEnabled("floodgate")) {
+            try {
+                pluginManager.registerEvents(new com.p2wn.diary.listeners.MobileDiary(this), this);
+            } catch (LinkageError | RuntimeException err) {
+                getLogger().warning("Bedrock diary forms unavailable: " + err);
+            }
+        }
         pluginManager.registerEvents(new ReaderBookListener(), this);
         pluginManager.registerEvents(new InventoryOpenListener(this), this);
         pluginManager.registerEvents(new ItemProtectionListener(this), this);

@@ -4,6 +4,10 @@ This file documents the player-facing diary behavior on Enthusia SMP. The main [
 
 The production values below were checked against the live Enthusia configuration and current source on August 22, 2026.
 
+## Opening a diary on Bedrock
+
+Hold the diary in your main hand and start crouching to open it. Tap Next or Previous to read. Owners can edit a page or add one at the end. Review the preview and tap Save. Keep the same diary selected until you finish. The mobile editor accepts up to 256 characters per page and 100 pages per diary. Longer or multiline pages are read-only in the mobile editor.
+
 ## Personalize a signed book
 
 Write `{reader}` anywhere on a page before signing a normal book and quill. For example, `Welcome, {reader}!` appears as `Welcome, Alex!` when Alex reads it. You can use it more than once and on multiple pages. Leave room for longer usernames when laying out a page.
