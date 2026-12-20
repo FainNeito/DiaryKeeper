@@ -100,6 +100,12 @@ public final class RestrictionService {
                 && isLumaGuildVault(view.getTopInventory());
     }
 
+    public static boolean isBundle(ItemStack item) {
+        if (item == null) return false;
+        Material type = item.getType();
+        return type == Material.BUNDLE || (type != null && type.name().endsWith("_BUNDLE"));
+    }
+
     public boolean isDiaryOrNestedDiary(ItemStack item) {
         return isDiaryOrNestedDiary(item, 0);
     }
@@ -111,10 +117,12 @@ public final class RestrictionService {
         if (diaryItem.isDiary(item)) {
             return true;
         }
-        if (depth >= 2 || !item.hasItemMeta()) {
+        if (!item.hasItemMeta()) {
             return false;
         }
-        if (item.getType() == Material.BUNDLE && item.hasItemMeta() && item.getItemMeta() instanceof BundleMeta meta) {
+        // Do not accept a container whose contents exceed the inspection budget.
+        if (depth >= 16) return isBundle(item) || isShulkerBoxItem(item);
+        if (isBundle(item) && item.getItemMeta() instanceof BundleMeta meta) {
             for (ItemStack nested : meta.getItems()) {
                 if (isDiaryOrNestedDiary(nested, depth + 1)) {
                     return true;

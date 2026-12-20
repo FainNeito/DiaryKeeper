@@ -292,7 +292,7 @@ public final class DuplicateWatcher {
     }
 
     private void scanNestedStackContents(ItemStack stack, String holderName, String whereTag, String coords, List<Occurrence> out) {
-        if (stack.getType() == Material.BUNDLE && stack.hasItemMeta() && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
+        if (RestrictionService.isBundle(stack) && stack.hasItemMeta() && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
             for (ItemStack nested : bundleMeta.getItems()) {
                 scanItemStack(nested, holderName, "bundle->" + whereTag, coords, out);
             }

@@ -55,6 +55,12 @@ final class DiaryEditTextPolicyTest {
     }
 
     @Test
+    void punctuationInOldAndEditedPagesSurvives() {
+        when(meta.getPages()).thenReturn(List.of("I’m here…", "It's fine, really. (.) (,) (') “Yes!”"));
+        acceptAndCheckPages();
+    }
+
+    @Test
     void missingSwitchAcceptsUnicodeAndDoesNotRewritePages() {
         acceptAndCheckPages();
     }

@@ -9,6 +9,7 @@ import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 
 public final class DropTrackListener implements Listener {
@@ -34,16 +35,25 @@ public final class DropTrackListener implements Listener {
         plugin.voidWatcher().track(item);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent event) {
-        for (int i = 0; i < event.getDrops().size(); i++) {
-            var drop = event.getDrops().get(i);
-            if (!plugin.diaryService().isDiary(drop)) {
-                continue;
+        if (event.getKeepInventory()) return;
+        var damage = event.getEntity().getLastDamageCause();
+        boolean keep = damage != null && damage.getCause() == EntityDamageEvent.DamageCause.VOID
+                && plugin.configManager().cfg().getBoolean("void.return-to-dropper", true);
+        var drops = event.getDrops().listIterator();
+        while (drops.hasNext()) {
+            var drop = drops.next();
+            if (!plugin.diaryService().isDiary(drop)) continue;
+            if (keep) {
+                // The void may discard the entity before the ground watcher ever sees it.
+                if (!event.getItemsToKeep().contains(drop)) event.getItemsToKeep().add(drop);
+                drops.remove();
+            } else {
+                var tagged = drop.clone();
+                plugin.diaryService().tagLastDropper(tagged, event.getEntity().getUniqueId());
+                drops.set(tagged);
             }
-            var tagged = drop.clone();
-            plugin.diaryService().tagLastDropper(tagged, event.getEntity().getUniqueId());
-            event.getDrops().set(i, tagged);
         }
     }
 

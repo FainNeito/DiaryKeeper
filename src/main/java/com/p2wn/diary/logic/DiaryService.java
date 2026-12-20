@@ -371,7 +371,7 @@ public final class DiaryService {
         if (depth >= 2 || !stack.hasItemMeta()) {
             return false;
         }
-        if (stack.getType() == Material.BUNDLE && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
+        if (RestrictionService.isBundle(stack) && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
             for (ItemStack nested : bundleMeta.getItems()) {
                 if (containsDiary(nested, depth + 1)) {
                     return true;

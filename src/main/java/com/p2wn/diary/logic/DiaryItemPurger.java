@@ -63,7 +63,7 @@ public final class DiaryItemPurger {
         if (depth >= maxDepth || !stack.hasItemMeta()) {
             return new Result(stack, 0);
         }
-        if (stack.getType() == Material.BUNDLE && stack.getItemMeta() instanceof BundleMeta meta) {
+        if (RestrictionService.isBundle(stack) && stack.getItemMeta() instanceof BundleMeta meta) {
             List<ItemStack> items = new ArrayList<>();
             int removed = 0;
             for (ItemStack nested : meta.getItems()) {

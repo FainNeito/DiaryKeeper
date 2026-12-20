@@ -214,7 +214,7 @@ public final class DiaryTrackerService {
             return;
         }
 
-        if (stack.getType() == Material.BUNDLE && stack.hasItemMeta() && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
+        if (RestrictionService.isBundle(stack) && stack.hasItemMeta() && stack.getItemMeta() instanceof BundleMeta bundleMeta) {
             List<ItemStack> items = bundleMeta.getItems();
             for (int index = 0; index < items.size(); index++) {
                 scanItemStack(items.get(index), withNested(currentLocation, "inside bundle slot " + index), observed);
