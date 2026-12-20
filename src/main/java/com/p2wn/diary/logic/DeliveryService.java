@@ -428,7 +428,7 @@ public final class DeliveryService {
         if (depth >= maxDepth) {
             return false;
         }
-        if (item.getType() == Material.BUNDLE && meta instanceof BundleMeta bundleMeta) {
+        if (RestrictionService.isBundle(item) && meta instanceof BundleMeta bundleMeta) {
             for (ItemStack nested : bundleMeta.getItems()) {
                 if (containsDeliveryToken(nested, token, diaryPlugin, depth + 1, maxDepth)) {
                     return true;

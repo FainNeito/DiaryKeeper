@@ -94,7 +94,7 @@ public final class EnderChestGuardListener implements Listener {
 
     private boolean isDiaryContainingBundle(ItemStack item) {
         return item != null
-                && item.getType() == org.bukkit.Material.BUNDLE
+                && com.p2wn.diary.logic.RestrictionService.isBundle(item)
                 && plugin.restrictionService().isDiaryOrNestedDiary(item);
     }
 }
