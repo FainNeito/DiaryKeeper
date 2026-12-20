@@ -4,6 +4,14 @@ This file documents the player-facing diary behavior on Enthusia SMP. The main [
 
 The production values below were checked against the live Enthusia configuration and current source on August 22, 2026.
 
+## Personalize a signed book
+
+Write `{reader}` anywhere on a page before signing a normal book and quill. For example, `Welcome, {reader}!` appears as `Welcome, Alex!` when Alex reads it. You can use it more than once and on multiple pages. Leave room for longer usernames when laying out a page.
+
+Open the signed book in either hand. For a private view of a book on a lectern, sneak and right-click with empty hands. A regular lectern click keeps the shared page and Take Book controls.
+
+Only the exact lowercase `{reader}` changes. The saved pages, title, author, and writable diaries stay unchanged.
+
 ## Your diary
 
 On a player's first join, DiaryKeeper issues:
